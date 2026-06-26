@@ -1,0 +1,207 @@
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+import subprocess
+import threading
+from collections import defaultdict
+from datetime import datetime
+
+
+def scan_wifi() -> dict:
+    networks = defaultdict(list)
+    result = subprocess.check_output(
+        ["nmcli", "-t", "-f", "SSID,BSSID,SIGNAL,SECURITY", "device", "wifi", "list"],
+        text=True
+    )
+    for line in result.splitlines():
+        parts = line.split(":")
+        if len(parts) < 4:
+            continue
+        ssid     = parts[0].strip()
+        bssid    = parts[1].strip()
+        signal   = parts[2].strip()
+        security = ":".join(parts[3:]).strip()
+        if ssid:
+            networks[ssid].append((bssid, signal, security))
+    return networks
+
+
+def classify(aps: list) -> str:
+    count = len(aps)
+    if count == 1:
+        return "Safe"
+    if count == 2:
+        return "Suspicious"
+    return "High Risk"
+
+
+class FakeWiFiDetector(tk.Tk):
+    BG      = "#0f1117"
+    SURFACE = "#1a1d27"
+    ACCENT  = "#00d4ff"
+    DANGER  = "#ff4757"
+    WARNING = "#ffa502"
+    SUCCESS = "#2ed573"
+    TEXT    = "#e8eaf6"
+    SUBTEXT = "#8892b0"
+
+    def __init__(self):
+        super().__init__()
+        self.title("Fake WiFi Detector")
+        self.geometry("980x580")
+        self.minsize(800, 480)
+        self.configure(bg=self.BG)
+        self._build_ui()
+
+    def _build_ui(self):
+        self._build_header()
+        self._build_controls()
+        self._build_table()
+        self._build_statusbar()
+
+    def _build_header(self):
+        hdr = tk.Frame(self, bg=self.BG)
+        hdr.pack(fill="x", padx=24, pady=(20, 0))
+        tk.Label(hdr, text="📡  Fake WiFi Detector", font=("Segoe UI", 20, "bold"),
+                 fg=self.ACCENT, bg=self.BG).pack(side="left")
+        tk.Label(hdr, text="Evil Twin Attack Scanner", font=("Segoe UI", 10),
+                 fg=self.SUBTEXT, bg=self.BG).pack(side="left", padx=(12, 0), pady=(6, 0))
+
+    def _build_controls(self):
+        bar = tk.Frame(self, bg=self.BG)
+        bar.pack(fill="x", padx=24, pady=14)
+
+        self.scan_btn = tk.Button(
+            bar, text="▶  Scan Networks", font=("Segoe UI", 11, "bold"),
+            bg=self.ACCENT, fg=self.BG, activebackground="#00b8e0",
+            relief="flat", padx=20, pady=8, cursor="hand2",
+            command=self._start_scan_thread
+        )
+        self.scan_btn.pack(side="left")
+
+        tk.Button(
+            bar, text="✕  Clear", font=("Segoe UI", 10),
+            bg=self.SURFACE, fg=self.SUBTEXT, activebackground="#252836",
+            relief="flat", padx=14, pady=8, cursor="hand2",
+            command=self._clear_results
+        ).pack(side="left", padx=(10, 0))
+
+        self.badge_frame = tk.Frame(bar, bg=self.BG)
+        self.badge_frame.pack(side="right")
+        self._badges = {}
+        for label, color in [("Safe", self.SUCCESS), ("Suspicious", self.WARNING), ("High Risk", self.DANGER)]:
+            f = tk.Frame(self.badge_frame, bg=color, padx=8, pady=3)
+            f.pack(side="left", padx=4)
+            lbl = tk.Label(f, text=f"0  {label}", font=("Segoe UI", 9, "bold"), bg=color, fg=self.BG)
+            lbl.pack()
+            self._badges[label] = lbl
+
+    def _build_table(self):
+        wrapper = tk.Frame(self, bg=self.SURFACE)
+        wrapper.pack(fill="both", expand=True, padx=24, pady=(0, 8))
+
+        cols   = ("SSID", "BSSID", "Signal (%)", "Security", "Status")
+        widths = (220, 180, 90, 190, 110)
+
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("Custom.Treeview",
+            background=self.SURFACE, foreground=self.TEXT,
+            fieldbackground=self.SURFACE, rowheight=28,
+            font=("Segoe UI", 10), bordercolor=self.SURFACE, relief="flat")
+        style.configure("Custom.Treeview.Heading",
+            background="#252836", foreground=self.SUBTEXT,
+            font=("Segoe UI", 9, "bold"), relief="flat")
+        style.map("Custom.Treeview",
+            background=[("selected", "#252836")],
+            foreground=[("selected", self.ACCENT)])
+
+        self.tree = ttk.Treeview(wrapper, columns=cols, show="headings", style="Custom.Treeview")
+        for col, w in zip(cols, widths):
+            self.tree.heading(col, text=col)
+            self.tree.column(col, width=w, anchor="w" if col == "SSID" else "center")
+
+        sb = ttk.Scrollbar(wrapper, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self.tree.tag_configure("safe",       foreground=self.SUCCESS)
+        self.tree.tag_configure("suspicious", foreground=self.WARNING)
+        self.tree.tag_configure("high_risk",  foreground=self.DANGER)
+
+    def _build_statusbar(self):
+        self.status_var = tk.StringVar(value="Ready — press Scan to start.")
+        bar = tk.Frame(self, bg="#0a0c12")
+        bar.pack(fill="x", side="bottom")
+        tk.Label(bar, textvariable=self.status_var, font=("Segoe UI", 9),
+                 fg=self.SUBTEXT, bg="#0a0c12", anchor="w", padx=16, pady=5).pack(fill="x")
+
+    def _start_scan_thread(self):
+        self.scan_btn.config(state="disabled", text="⏳  Scanning…")
+        self.status_var.set("Scanning networks…")
+        threading.Thread(target=self._run_scan, daemon=True).start()
+
+    def _run_scan(self):
+        try:
+            networks = scan_wifi()
+            self.after(0, lambda: self._populate_results(networks))
+        except FileNotFoundError:
+            self.after(0, lambda: messagebox.showerror(
+                "nmcli Not Found",
+                "nmcli is not installed.\nInstall: sudo apt install network-manager"))
+            self.after(0, self._reset_button)
+        except Exception as e:
+            self.after(0, lambda: messagebox.showerror("Error", str(e)))
+            self.after(0, self._reset_button)
+
+    def _populate_results(self, networks: dict):
+        self.tree.delete(*self.tree.get_children())
+        counts = {"Safe": 0, "Suspicious": 0, "High Risk": 0}
+        suspicious_ssids = []
+
+        for ssid, aps in sorted(networks.items()):
+            status = classify(aps)
+            counts[status] += 1
+            tag = status.lower().replace(" ", "_")
+            for bssid, signal, security in aps:
+                self.tree.insert("", "end",
+                    values=(ssid, bssid, signal, security or "None", status),
+                    tags=(tag,))
+            if status != "Safe":
+                suspicious_ssids.append((ssid, status, len(aps)))
+
+        for label, lbl_widget in self._badges.items():
+            lbl_widget.config(text=f"{counts[label]}  {label}")
+
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.status_var.set(
+            f"Last scan: {ts}  •  {sum(counts.values())} network(s)  •  "
+            f"{counts['Suspicious']} suspicious  •  {counts['High Risk']} high-risk")
+
+        self._reset_button()
+        self._show_alert(suspicious_ssids)
+
+    def _show_alert(self, suspicious: list):
+        if not suspicious:
+            messagebox.showinfo("All Clear ✓", "No duplicate SSIDs detected.\nYour environment looks safe.")
+            return
+        lines = "\n".join(f"  • {ssid}  [{status}]  — {n} APs" for ssid, status, n in suspicious)
+        messagebox.showwarning("⚠  Suspicious Networks Detected",
+            f"Duplicate SSIDs found:\n\n{lines}\n\n"
+            "This may indicate an Evil Twin attack.\n"
+            "Avoid banking or sensitive activity on these networks.")
+
+    def _clear_results(self):
+        self.tree.delete(*self.tree.get_children())
+        for label, lbl in self._badges.items():
+            lbl.config(text=f"0  {label}")
+        self.status_var.set("Cleared — press Scan to start a new scan.")
+
+    def _reset_button(self):
+        self.scan_btn.config(state="normal", text="▶  Scan Networks")
+
+
+if __name__ == "__main__":
+    app = FakeWiFiDetector()
+    app.mainloop()
